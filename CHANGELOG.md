@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Set a default SQLite `busy_timeout` of 5000ms so writes wait for a lock held by another process (such as a backup) instead of failing immediately with `database is locked`. Override it with `_pragma=busy_timeout(N)` in the connection string
 - Add index on `txt(Subdomain)` so DNS lookups no longer degrade to full table scans as registrations grow (created idempotently on startup, applies to existing databases)
 - Split DB timeouts: a short read timeout on the DNS hot path so a stalled connection no longer pins a worker for 20s after the resolver has already given up
 - Recycle idle PostgreSQL connections within a minute (`SetConnMaxIdleTime`) so a silently-dropped TCP connection is retired before it stalls the next query borrowing it
