@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/erikstmartin/go-testdb"
 	"go.uber.org/zap"
@@ -320,5 +322,70 @@ func TestTXTSubdomainIndex(t *testing.T) {
 	}
 	if name != "idx_txt_subdomain" {
 		t.Errorf("Expected index name [idx_txt_subdomain], got [%s]", name)
+	}
+}
+
+func TestSQLiteConnection(t *testing.T) {
+	for i, test := range []struct {
+		input  string
+		output string
+	}{
+		{"acme-dns.db", "acme-dns.db?_pragma=busy_timeout(5000)"},
+		{":memory:", ":memory:?_pragma=busy_timeout(5000)"},
+		{"acme-dns.db?_pragma=journal_mode(WAL)", "acme-dns.db?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"},
+		{"acme-dns.db?_pragma=busy_timeout(10000)", "acme-dns.db?_pragma=busy_timeout(10000)"},
+		{"acme-dns.db?_pragma=BUSY_TIMEOUT(0)", "acme-dns.db?_pragma=BUSY_TIMEOUT(0)"},
+	} {
+		if res := sqliteConnection(test.input); res != test.output {
+			t.Errorf("Test %d: Expected [%s], got [%s]", i, test.output, res)
+		}
+	}
+}
+
+func TestSQLiteBusyTimeout(t *testing.T) {
+	// A write must wait for a lock held by another connection, such as a backup
+	// reading the database file, instead of failing with SQLITE_BUSY.
+	conf, logger := fakeConfigAndLogger()
+	conf.Database.Connection = filepath.Join(t.TempDir(), "acme-dns.db")
+	DB, err := Init(&conf, logger)
+	if err != nil {
+		t.Fatalf("Init failed, got error [%v]", err)
+	}
+	defer DB.Close()
+
+	var timeout int
+	if err := DB.GetBackend().QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatalf("Could not read busy_timeout, got error [%v]", err)
+	}
+	if timeout != 5000 {
+		t.Errorf("Expected busy_timeout [5000], got [%d]", timeout)
+	}
+
+	reg, err := DB.Register(acmedns.Cidrslice{})
+	if err != nil {
+		t.Fatalf("Registration failed, got error [%v]", err)
+	}
+
+	other, err := sql.Open("sqlite", conf.Database.Connection)
+	if err != nil {
+		t.Fatalf("Could not open second connection, got error [%v]", err)
+	}
+	defer other.Close()
+	tx, err := other.Begin()
+	if err != nil {
+		t.Fatalf("Could not begin transaction, got error [%v]", err)
+	}
+	var count int
+	if err := tx.QueryRow("SELECT count(*) FROM txt").Scan(&count); err != nil {
+		t.Fatalf("Could not take read lock, got error [%v]", err)
+	}
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		_ = tx.Rollback()
+	}()
+
+	reg.Value = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if err := DB.Update(reg.ACMETxtPost); err != nil {
+		t.Errorf("Update while another connection held a read lock failed, got error [%v]", err)
 	}
 }
